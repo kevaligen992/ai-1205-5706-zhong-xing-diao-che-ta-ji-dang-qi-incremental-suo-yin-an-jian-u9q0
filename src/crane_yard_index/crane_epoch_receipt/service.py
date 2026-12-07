@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from crane_yard_index.moment_fault_rollback.contracts import RollbackManifest
+from crane_yard_index.moment_fault_rollback.contracts import DECISION_WITHDRAWN, RollbackManifest
 from crane_yard_index.yard_epoch_switcher.contracts import EpochSwitchOutcome
 
 from .contracts import LedgerAuditSummary, ReceiptEntry
@@ -32,6 +32,15 @@ class CraneEpochReceiptService:
             if manifest is not None
             else ()
         )
+        withdrawn_postings = (
+            tuple(
+                (d.crane_id, d.window.start_ts, d.window.end_ts)
+                for d in manifest.posting_decisions
+                if d.decision == DECISION_WITHDRAWN
+            )
+            if manifest is not None
+            else ()
+        )
         return self._ledger.append_receipt(
             epoch_id=outcome.new_state.epoch_id,
             previous_epoch_id=outcome.previous_epoch,
@@ -42,6 +51,7 @@ class CraneEpochReceiptService:
             manifest_id=(None if manifest is None else manifest.manifest_id),
             withdrawn_cranes=withdrawn,
             recorded_ts=outcome.new_state.updated_ts,
+            withdrawn_postings=withdrawn_postings,
         )
 
     def list_receipts(self) -> list[ReceiptEntry]:

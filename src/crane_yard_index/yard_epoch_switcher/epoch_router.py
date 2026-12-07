@@ -196,6 +196,34 @@ class WalEpochStore:
             propagation_targets=PROPAGATION_MODULES,
         )
 
+    def find_epoch_by_source_batch(self, source_batch: str, action: str = "ROLLBACK") -> EpochState | None:
+        """Locate the newest committed epoch carrying the given source batch marker."""
+        with open_wal_connection(self._db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT epoch_id, config_hash, source_batch, action,
+                       parent_epoch_id, reverted_to_epoch, updated_ts
+                FROM dispatch_epochs
+                WHERE source_batch = ? AND action = ?
+                ORDER BY epoch_id DESC
+                LIMIT 1;
+                """,
+                (source_batch, action),
+            ).fetchone()
+            if row is None:
+                return None
+            return EpochState(
+                epoch_id=int(row["epoch_id"]),
+                config_hash=str(row["config_hash"]),
+                source_batch=str(row["source_batch"]),
+                action=str(row["action"]),
+                parent_epoch_id=int(row["parent_epoch_id"]),
+                reverted_to_epoch=(
+                    None if row["reverted_to_epoch"] is None else int(row["reverted_to_epoch"])
+                ),
+                updated_ts=int(row["updated_ts"]),
+            )
+
     def history(self) -> list[dict[str, Any]]:
         """Return ordered generation history from SQLite WAL store."""
         with open_wal_connection(self._db_path) as conn:

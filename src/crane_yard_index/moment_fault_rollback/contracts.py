@@ -7,6 +7,16 @@ from typing import Any
 
 from crane_yard_index.boom_fleet_ingest.contracts import ScheduleWindow
 
+# Adjudication outcomes for a single published dispatch posting.
+DECISION_WITHDRAWN = "WITHDRAWN"
+DECISION_RETAINED = "RETAINED"
+
+# Adjudication reason codes (deterministic, auditable).
+REASON_FAULT_WINDOW_OVERLAP = "FAULT_WINDOW_OVERLAP"
+REASON_TAINTED_PROVENANCE = "TAINTED_PROVENANCE"
+REASON_CLEAN_PROVENANCE = "CLEAN_PROVENANCE"
+REASON_UNAFFECTED_CRANE = "UNAFFECTED_CRANE"
+
 
 @dataclass(frozen=True)
 class LmiFaultAlert:
@@ -19,6 +29,33 @@ class LmiFaultAlert:
     fault_window: ScheduleWindow
     target_revert_epoch: int
     severity: str = "CRITICAL"
+
+
+@dataclass(frozen=True)
+class PublicationRecord:
+    """Provenance of one currently published AVAILABLE dispatch posting."""
+
+    crane_id: str
+    event_id: str
+    batch_id: str
+    epoch_id: int
+    window: ScheduleWindow
+    event_ts: int
+    lmi_cert_expiry_ts: int
+
+
+@dataclass(frozen=True)
+class PostingDecision:
+    """System adjudication of a single dispatch posting: withdrawn or retained."""
+
+    crane_id: str
+    event_id: str
+    window: ScheduleWindow
+    published_epoch: int
+    source_batch: str
+    event_ts: int
+    decision: str
+    reason_code: str
 
 
 @dataclass(frozen=True)
@@ -44,6 +81,7 @@ class RollbackManifest:
     config_hash: str
     items: tuple[CraneRollbackItem, ...]
     created_ts: int
+    posting_decisions: tuple[PostingDecision, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -54,3 +92,5 @@ class RollbackExecutionResult:
     manifest: RollbackManifest | None
     propagation_targets: tuple[str, ...] = field(default_factory=tuple)
     reason: str = "OK"
+    replayed: bool = False
+    receipt_hash: str | None = None

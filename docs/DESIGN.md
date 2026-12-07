@@ -36,6 +36,8 @@
 | 空集与零正样本安全评测 | 查询无相关真值吊车或空候选集；直觉处理易导致：计算 `DCG / IDCG` 触发 `ZeroDivisionError` 或返回虚高 1.0 | 显式标注 `EMPTY_RELEVANT` 并将空集剔除宏平均分母 | `src/crane_yard_index/lift_radius_retriever/radius_matcher.py:179` | `tests/test_lift_radius_retriever.py::TestLiftRadiusRetriever::test_empty_relevant_cranes_safe_metrics` |
 | 多路异构分数融合与位置纠偏 | 异构幅重/距离/BM25 直接线性相加；直觉处理易导致：BM25 常数放缩导致单一通道垄断排序及首屏偏置 | Z-Score 校准 + RRF 秩融合 + IPS 逆倾向位置纠偏 | `src/crane_yard_index/lift_radius_retriever/radius_matcher.py:143` | `tests/test_lift_radius_retriever.py::TestLiftRadiusRetriever::test_channel_scaling_invariance_and_ips_debiasing` |
 | 版本与参数变更缓存自动失效 | 世代切换或超参修改后缓存陈旧；直觉处理易导致：继续命中旧分桶/旧墓碑/旧检索排序缓存 | 缓存键绑定 `(epoch_id, config_hash)` 并在变更时立即失效 | `src/crane_yard_index/tonnage_postings_seg/service.py:63` | `tests/test_tonnage_postings_seg.py::TestTonnagePostingsSeg::test_cache_invalidation_on_epoch_and_config_change` |
+| 失检与正常车混批的撤排裁定 | 同一批含失检车与正常车；整版退回安全旧版会丢失正常车后来发布的档期，按车回退又会沿用来源说不清的档期 | 基于发布台账逐档期裁定：故障窗相交或故障窗内上报的档期撤回，其余留存；裁定与故障窗接地规则持久化于 SQLite WAL，建段前过滤、重启后重放 | `src/crane_yard_index/moment_fault_rollback/fault_reverter.py:66` `src/crane_yard_index/moment_fault_rollback/rollback_registry.py:19` | `tests/test_moment_fault_rollback.py::TestPostingAdjudication::test_adjudication_keeps_clean_postings_and_withdraws_tainted_ones` |
+| 撤排中断恢复与告警重试幂等 | 撤排中途崩溃或同一告警重试；直觉处理易导致：世代二次切换、已撤档期重启后复活、回执版本互相矛盾 | `PENDING -> DONE` 告警状态机锚定后恰切换一次世代；恢复时按 `source_batch = rollback:{alert_id}` 认领已提交世代；DONE 告警重试直接沿用原清单、原回执哈希与原生效版本 | `src/crane_yard_index/moment_fault_rollback/service.py:71` | `tests/test_moment_fault_rollback.py::TestInterruptedRollbackRecovery::test_recovery_after_epoch_switch_adopts_committed_epoch` |
 
 ## 4. 核心不变式与一致性约束
 

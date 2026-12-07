@@ -49,3 +49,15 @@ $$\text{LogSumExp}(x / T) = x_{\max} + \ln \sum_j \exp(x_j / T - x_{\max}), \qua
 - **世代与配置缓存键**：`tonnage_postings_seg`、`jib_lock_tombstone` 与 `lift_radius_retriever` 的缓存均绑定 `(epoch_id, config_hash)`，任一世代推进/回滚或超参变更即触发缓存失效重算。
 - **只读容器回退**：若首选运行目录不可写（例如 `/work:ro`），`core/yard_wal.py` 自动回退至系统临时目录下的哈希隔离目录。
 - **哈希链账本**：`crane_epoch_receipt` 逐条链接 `prev_receipt_hash -> receipt_hash`（SHA-256），保证世代单调递增与撤排清单可核验。
+
+## 4. 撤排裁定、幂等与恢复语义
+
+- **逐档期裁定（替代整版回退/按车回退）**：LMI 告警触发时，`moment_fault_rollback` 基于发布台账（`publications`：批次、世代、事件上报时间 `event_ts`）对每个已发布档期独立裁定，而非整版退回安全旧版（会丢失正常车后来发布的档期）或按车回退（会沿用来源说不清的档期）：
+  - 非涉事车档期 → `RETAINED / UNAFFECTED_CRANE`；
+  - 涉事车档期窗口与故障窗 `[Fs, Fe)` 相交 → `WITHDRAWN / FAULT_WINDOW_OVERLAP`；
+  - 涉事车档期来源事件在故障窗内上报（`Fs <= event_ts < Fe`）→ `WITHDRAWN / TAINTED_PROVENANCE`；
+  - 其余（窗口不相交且上报早于故障窗）→ `RETAINED / CLEAN_PROVENANCE`。
+- **回执**：撤排回执给出档期级撤排清单（`withdrawn_postings`）、留存清单（`retained_postings`）与生效版本 `(new_epoch_id, config_hash)`；档期级清单同时写入哈希链账本（`withdrawn_postings` 入链可核验）。
+- **撤排持久化**：裁定结果、故障窗接地规则与告警状态机（`PENDING -> DONE`）持久化于 `rollback_registry.sqlite3`；建段前过滤已撤档期，重启或中断恢复后已撤档期不得重新出现在调遣结果中。
+- **故障窗拦截**：涉事车在故障窗内即使重新上报新档期，检索时仍被持久化接地规则拦截（`不能入选`）；故障窗关闭后重新上报的档期可正常入选。
+- **告警幂等**：同一 `alert_id` 重试不重复撤排、不二次切换世代，直接沿用原清单、原回执哈希与原生效版本；中断（PENDING）的告警在恢复/重启时恰好补完一次——已切换的世代按 `source_batch = rollback:{alert_id}` 认领，不重复切换。

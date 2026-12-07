@@ -21,6 +21,7 @@ class ReceiptEntry:
     prev_receipt_hash: str
     receipt_hash: str
     recorded_ts: int
+    withdrawn_postings: tuple[tuple[str, int, int], ...] = ()
 
 
 @dataclass(frozen=True)

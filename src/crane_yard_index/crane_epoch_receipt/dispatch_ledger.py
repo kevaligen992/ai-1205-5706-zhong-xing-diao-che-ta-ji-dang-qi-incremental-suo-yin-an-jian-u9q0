@@ -59,6 +59,18 @@ class WalDispatchLedger:
                     );
                     """
                 )
+                # Forward-migrate pre-existing ledgers: posting-level withdrawal list.
+                cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(dispatch_receipts);").fetchall()
+                }
+                if "withdrawn_postings_json" not in cols:
+                    conn.execute(
+                        """
+                        ALTER TABLE dispatch_receipts
+                        ADD COLUMN withdrawn_postings_json TEXT NOT NULL DEFAULT '[]';
+                        """
+                    )
                 conn.execute("COMMIT;")
             except Exception:
                 conn.execute("ROLLBACK;")
@@ -66,6 +78,7 @@ class WalDispatchLedger:
 
     @staticmethod
     def _row_to_entry(row: Any) -> ReceiptEntry:
+        raw_postings = json.loads(row["withdrawn_postings_json"]) if "withdrawn_postings_json" in row.keys() else []
         return ReceiptEntry(
             receipt_seq=int(row["receipt_seq"]),
             epoch_id=int(row["epoch_id"]),
@@ -79,6 +92,9 @@ class WalDispatchLedger:
             prev_receipt_hash=str(row["prev_receipt_hash"]),
             receipt_hash=str(row["receipt_hash"]),
             recorded_ts=int(row["recorded_ts"]),
+            withdrawn_postings=tuple(
+                (str(p[0]), int(p[1]), int(p[2])) for p in raw_postings
+            ),
         )
 
     @staticmethod
@@ -93,6 +109,7 @@ class WalDispatchLedger:
         withdrawn_cranes: tuple[str, ...],
         prev_receipt_hash: str,
         recorded_ts: int,
+        withdrawn_postings: tuple[tuple[str, int, int], ...] = (),
     ) -> str:
         return compute_payload_hash(
             {
@@ -104,6 +121,7 @@ class WalDispatchLedger:
                 "propagated_modules": list(propagated_modules),
                 "manifest_id": manifest_id,
                 "withdrawn_cranes": list(withdrawn_cranes),
+                "withdrawn_postings": [list(p) for p in withdrawn_postings],
                 "prev_receipt_hash": prev_receipt_hash,
                 "recorded_ts": recorded_ts,
             }
@@ -120,10 +138,12 @@ class WalDispatchLedger:
         manifest_id: str | None = None,
         withdrawn_cranes: tuple[str, ...] = (),
         recorded_ts: int = 0,
+        withdrawn_postings: tuple[tuple[str, int, int], ...] = (),
     ) -> ReceiptEntry:
         """Append a hash-chained receipt inside SQLite BEGIN IMMEDIATE and export atomic JSON."""
         ts_val = recorded_ts or int(time.time())
         clean_cranes = tuple(sorted(withdrawn_cranes))
+        clean_postings = tuple(sorted(withdrawn_postings))
 
         with open_wal_connection(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -143,14 +163,15 @@ class WalDispatchLedger:
                     withdrawn_cranes=clean_cranes,
                     prev_receipt_hash=prev_hash,
                     recorded_ts=ts_val,
+                    withdrawn_postings=clean_postings,
                 )
                 cur = conn.execute(
                     """
                     INSERT INTO dispatch_receipts (
                         epoch_id, previous_epoch_id, config_hash, action, source_batch,
                         propagated_modules_json, manifest_id, withdrawn_cranes_json,
-                        prev_receipt_hash, receipt_hash, recorded_ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        prev_receipt_hash, receipt_hash, recorded_ts, withdrawn_postings_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         epoch_id,
@@ -164,6 +185,7 @@ class WalDispatchLedger:
                         prev_hash,
                         entry_hash,
                         ts_val,
+                        json.dumps([list(p) for p in clean_postings], ensure_ascii=False),
                     ),
                 )
                 seq_id = int(cur.lastrowid)
@@ -185,6 +207,7 @@ class WalDispatchLedger:
             prev_receipt_hash=prev_hash,
             receipt_hash=entry_hash,
             recorded_ts=ts_val,
+            withdrawn_postings=clean_postings,
         )
         self._export_ledger_json()
         return entry
@@ -212,6 +235,7 @@ class WalDispatchLedger:
                     "propagated_modules": list(e.propagated_modules),
                     "manifest_id": e.manifest_id,
                     "withdrawn_cranes": list(e.withdrawn_cranes),
+                    "withdrawn_postings": [list(p) for p in e.withdrawn_postings],
                     "prev_receipt_hash": e.prev_receipt_hash,
                     "receipt_hash": e.receipt_hash,
                     "recorded_ts": e.recorded_ts,
@@ -265,6 +289,7 @@ class WalDispatchLedger:
                 withdrawn_cranes=e.withdrawn_cranes,
                 prev_receipt_hash=e.prev_receipt_hash,
                 recorded_ts=e.recorded_ts,
+                withdrawn_postings=e.withdrawn_postings,
             )
             if recomputed != e.receipt_hash:
                 hash_chain_valid = False

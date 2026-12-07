@@ -66,6 +66,10 @@ class EpochSwitcherService:
             )
         )
 
+    def find_rollback_epoch(self, alert_id: str) -> EpochState | None:
+        """Locate the epoch previously committed for an LMI rollback alert (crash recovery)."""
+        return self._store.find_epoch_by_source_batch(source_batch=f"rollback:{alert_id}")
+
     def get_history(self) -> list[dict[str, Any]]:
         """List all recorded generation transitions."""
         return self._store.history()

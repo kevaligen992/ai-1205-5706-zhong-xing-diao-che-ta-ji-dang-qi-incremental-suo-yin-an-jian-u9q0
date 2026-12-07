@@ -14,10 +14,16 @@ from crane_yard_index.crane_epoch_receipt.service import CraneEpochReceiptServic
 from crane_yard_index.jib_lock_tombstone.service import SafetyTombstoneService
 from crane_yard_index.lift_radius_retriever.contracts import LiftQuery, RetrieverConfig
 from crane_yard_index.lift_radius_retriever.service import LiftRadiusRetrieverService
+from crane_yard_index.moment_fault_rollback.contracts import (
+    DECISION_RETAINED,
+    DECISION_WITHDRAWN,
+    RollbackManifest,
+)
 from crane_yard_index.moment_fault_rollback.service import MomentFaultRollbackService
 from crane_yard_index.tonnage_postings_seg.contracts import SegmentBuildConfig
 from crane_yard_index.tonnage_postings_seg.service import TonnagePostingsService
 from crane_yard_index.yard_epoch_switcher.contracts import EpochSwitchOutcome, StaleEpochError
+from crane_yard_index.yard_epoch_switcher.epoch_router import PROPAGATION_MODULES
 from crane_yard_index.yard_epoch_switcher.service import EpochSwitcherService
 
 
@@ -125,14 +131,35 @@ class CraneYardPipeline:
         )
         self.receipt_svc = CraneEpochReceiptService(state_dir=self.epoch_svc.state_dir)
 
+        # Recover interrupted rollbacks exactly once, then replay persisted fault-window
+        # grounding rules so a restarted process keeps blocking re-reported faulty cranes.
+        recovered = self.rollback_svc.recover_interrupted_rollbacks(config_payload=self.raw_config)
+        for manifest in recovered:
+            state = self.epoch_svc.find_rollback_epoch(manifest.alert_id)
+            if state is None:
+                continue
+            outcome = EpochSwitchOutcome(
+                previous_epoch=state.parent_epoch_id,
+                new_state=state,
+                propagation_targets=PROPAGATION_MODULES,
+            )
+            receipt = self.receipt_svc.record_epoch_switch(outcome, manifest=manifest)
+            self.rollback_svc.attach_receipt(manifest.alert_id, receipt.receipt_hash)
+        grounding_rules = self.rollback_svc.load_active_grounding_rules()
+        if grounding_rules:
+            self.tombstone_svc.register_rules(grounding_rules, replace=False)
+
     def propagate_epoch(self, epoch_id: int, config_hash: str) -> None:
         """Propagate (epoch_id, config_hash) to postings, tombstones, and retriever."""
         self.postings_svc.apply_epoch_propagation(epoch_id, config_hash)
         self.tombstone_svc.apply_epoch_propagation(epoch_id, config_hash)
         self.retriever_svc.apply_epoch_propagation(epoch_id, config_hash)
-        # Ensure active segment is rebuilt for the new generation from current available slices
+        # Rebuild the active segment for the new generation, excluding withdrawn postings
+        dispatchable = self.rollback_svc.filter_dispatchable_slices(
+            self.ingest_svc.get_available_slices()
+        )
         self.postings_svc.build_or_get_segment(
-            self.ingest_svc.get_available_slices(),
+            dispatchable,
             epoch_id=epoch_id,
             config_hash=config_hash,
         )
@@ -160,6 +187,12 @@ class CraneYardPipeline:
             source_batch=batch_id,
             timestamp_ts=timestamp_ts,
         )
+        # Record publication provenance so LMI rollback can adjudicate postings later
+        self.rollback_svc.record_publication(
+            epoch_id=outcome.new_state.epoch_id,
+            batch_id=batch_id,
+            resolved_slices=ingest_res.resolved_slices,
+        )
         self.propagate_epoch(outcome.new_state.epoch_id, outcome.new_state.config_hash)
         receipt = self.receipt_svc.record_epoch_switch(outcome)
 
@@ -186,7 +219,10 @@ class CraneYardPipeline:
 
     def apply_safety_rules(self, raw_rules: list[dict[str, Any]], replace: bool = True) -> dict[str, Any]:
         """Register safety grounding rules and report compiled tombstones and overlap conflicts."""
-        snap = self.tombstone_svc.register_rules(raw_rules, replace=replace)
+        # Persisted fault-window groundings must survive a full rule replacement
+        grounding_rules = self.rollback_svc.load_active_grounding_rules()
+        merged_rules = list(raw_rules) + grounding_rules if replace else list(raw_rules)
+        snap = self.tombstone_svc.register_rules(merged_rules, replace=replace)
         # Clear retriever cache since active tombstones changed within current epoch
         self.retriever_svc.apply_epoch_propagation(
             snap.epoch_id,
@@ -232,6 +268,60 @@ class CraneYardPipeline:
         summary = self.retriever_svc.aggregate_batch_metrics(metrics_list)
         return {"queries": responses, "aggregate_metrics": summary}
 
+    @staticmethod
+    def _rollback_receipt_payload(
+        manifest: RollbackManifest,
+        reason: str,
+        replayed: bool,
+        receipt_hash: str | None,
+    ) -> dict[str, Any]:
+        """Build the rollback receipt: withdrawal/retention lists and effective version."""
+        withdrawn_postings = [
+            {
+                "crane_id": d.crane_id,
+                "event_id": d.event_id,
+                "window": [d.window.start_ts, d.window.end_ts],
+                "published_epoch": d.published_epoch,
+                "source_batch": d.source_batch,
+                "reason_code": d.reason_code,
+            }
+            for d in manifest.posting_decisions
+            if d.decision == DECISION_WITHDRAWN
+        ]
+        retained_postings = [
+            {
+                "crane_id": d.crane_id,
+                "event_id": d.event_id,
+                "window": [d.window.start_ts, d.window.end_ts],
+                "published_epoch": d.published_epoch,
+                "source_batch": d.source_batch,
+                "reason_code": d.reason_code,
+            }
+            for d in manifest.posting_decisions
+            if d.decision == DECISION_RETAINED
+        ]
+        return {
+            "executed": True,
+            "reason": reason,
+            "replayed": replayed,
+            "manifest_id": manifest.manifest_id,
+            "from_epoch": manifest.from_epoch,
+            "target_safe_epoch": manifest.target_safe_epoch,
+            "new_epoch_id": manifest.new_epoch_id,
+            "config_hash": manifest.config_hash,
+            "withdrawn_cranes": [item.crane_id for item in manifest.items],
+            "withdrawn_postings": withdrawn_postings,
+            "retained_postings": retained_postings,
+            "receipt_hash": receipt_hash,
+        }
+
+    def _find_receipt_hash_by_manifest(self, manifest_id: str) -> str | None:
+        """Locate the ledger receipt hash for a manifest (fallback for interrupted attach)."""
+        for entry in self.receipt_svc.list_receipts():
+            if entry.manifest_id == manifest_id:
+                return entry.receipt_hash
+        return None
+
     def trigger_lmi_rollback(
         self,
         raw_alert: dict[str, Any],
@@ -248,31 +338,41 @@ class CraneYardPipeline:
         if not res.executed or res.manifest is None:
             return {"executed": False, "reason": res.reason}
 
+        manifest = res.manifest
+        if res.replayed:
+            # Idempotent retry: reuse the original receipt and effective version as-is.
+            receipt_hash = res.receipt_hash or self._find_receipt_hash_by_manifest(
+                manifest.manifest_id
+            )
+            return self._rollback_receipt_payload(
+                manifest,
+                reason=res.reason,
+                replayed=True,
+                receipt_hash=receipt_hash,
+            )
+
         # Apply emergency safety rules generated by rollback manifest into M3
-        emergency_rules = [item.generated_safety_rule for item in res.manifest.items]
-        self.tombstone_svc.register_rules(emergency_rules, replace=False)
+        emergency_rules = [item.generated_safety_rule for item in manifest.items]
+        if emergency_rules:
+            self.tombstone_svc.register_rules(emergency_rules, replace=False)
 
         # Propagate new epoch and config_hash to M2/M3/M5
-        self.propagate_epoch(res.manifest.new_epoch_id, res.manifest.config_hash)
+        self.propagate_epoch(manifest.new_epoch_id, manifest.config_hash)
 
-        # Record rollback receipt in M7
+        # Record rollback receipt in M7 and bind it to the alert for idempotent replay
         outcome = EpochSwitchOutcome(
-            previous_epoch=res.manifest.from_epoch,
+            previous_epoch=manifest.from_epoch,
             new_state=self.epoch_svc.current_epoch(),
             propagation_targets=res.propagation_targets,
         )
-        receipt = self.receipt_svc.record_epoch_switch(outcome, manifest=res.manifest)
-        return {
-            "executed": True,
-            "reason": res.reason,
-            "manifest_id": res.manifest.manifest_id,
-            "from_epoch": res.manifest.from_epoch,
-            "target_safe_epoch": res.manifest.target_safe_epoch,
-            "new_epoch_id": res.manifest.new_epoch_id,
-            "config_hash": res.manifest.config_hash,
-            "withdrawn_cranes": [item.crane_id for item in res.manifest.items],
-            "receipt_hash": receipt.receipt_hash,
-        }
+        receipt = self.receipt_svc.record_epoch_switch(outcome, manifest=manifest)
+        self.rollback_svc.attach_receipt(manifest.alert_id, receipt.receipt_hash)
+        return self._rollback_receipt_payload(
+            manifest,
+            reason=res.reason,
+            replayed=False,
+            receipt_hash=receipt.receipt_hash,
+        )
 
     def run_demo(self, sample_dir: str | Path | None = None) -> dict[str, Any]:
         """Run complete end-to-end indexing, safety gating, retrieval, and rollback on sample_data."""

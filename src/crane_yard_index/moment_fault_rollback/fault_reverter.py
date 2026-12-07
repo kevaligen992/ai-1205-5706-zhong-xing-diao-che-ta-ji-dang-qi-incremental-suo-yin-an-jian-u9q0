@@ -1,9 +1,9 @@
-"""LMI fault evaluation, withdrawal manifest builder, and atomic manifest persistence."""
+"""LMI fault evaluation, posting adjudication, withdrawal manifest builder, and persistence."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from crane_yard_index.boom_fleet_ingest.contracts import ScheduleWindow
 from crane_yard_index.core.yard_wal import (
@@ -12,7 +12,19 @@ from crane_yard_index.core.yard_wal import (
     resolve_writable_dir,
 )
 
-from .contracts import CraneRollbackItem, LmiFaultAlert, RollbackManifest
+from .contracts import (
+    DECISION_RETAINED,
+    DECISION_WITHDRAWN,
+    REASON_CLEAN_PROVENANCE,
+    REASON_FAULT_WINDOW_OVERLAP,
+    REASON_TAINTED_PROVENANCE,
+    REASON_UNAFFECTED_CRANE,
+    CraneRollbackItem,
+    LmiFaultAlert,
+    PostingDecision,
+    PublicationRecord,
+    RollbackManifest,
+)
 
 
 def parse_lmi_fault_alert(raw: dict[str, Any]) -> LmiFaultAlert:
@@ -51,11 +63,57 @@ def should_trigger_rollback(alert: LmiFaultAlert, burst_threshold: int = 2) -> t
     return False, "BELOW_ROLLBACK_THRESHOLD"
 
 
+def adjudicate_postings(
+    alert: LmiFaultAlert,
+    publications: Iterable[PublicationRecord],
+) -> tuple[PostingDecision, ...]:
+    """Adjudicate each published posting: which dispatch slots stay and which are withdrawn.
+
+    A blanket revert to the safe epoch would drop later-published postings of healthy
+    cranes; a naive per-crane revert would keep postings whose provenance is tainted
+    by the fault window. The system therefore rules per posting:
+
+    - crane not named in the alert            -> RETAINED  (UNAFFECTED_CRANE)
+    - posting window overlaps the fault window -> WITHDRAWN (FAULT_WINDOW_OVERLAP)
+    - source event reported inside the window  -> WITHDRAWN (TAINTED_PROVENANCE)
+    - otherwise                                -> RETAINED  (CLEAN_PROVENANCE)
+    """
+    decisions: list[PostingDecision] = []
+    involved = set(alert.crane_ids)
+    ordered = sorted(
+        publications,
+        key=lambda p: (p.crane_id, p.window.start_ts, p.window.end_ts, p.event_id),
+    )
+    for pub in ordered:
+        if pub.crane_id not in involved:
+            decision, reason = DECISION_RETAINED, REASON_UNAFFECTED_CRANE
+        elif pub.window.overlaps(alert.fault_window):
+            decision, reason = DECISION_WITHDRAWN, REASON_FAULT_WINDOW_OVERLAP
+        elif alert.fault_window.start_ts <= pub.event_ts < alert.fault_window.end_ts:
+            decision, reason = DECISION_WITHDRAWN, REASON_TAINTED_PROVENANCE
+        else:
+            decision, reason = DECISION_RETAINED, REASON_CLEAN_PROVENANCE
+        decisions.append(
+            PostingDecision(
+                crane_id=pub.crane_id,
+                event_id=pub.event_id,
+                window=pub.window,
+                published_epoch=pub.epoch_id,
+                source_batch=pub.batch_id,
+                event_ts=pub.event_ts,
+                decision=decision,
+                reason_code=reason,
+            )
+        )
+    return tuple(decisions)
+
+
 def build_rollback_manifest(
     alert: LmiFaultAlert,
     from_epoch: int,
     new_epoch_id: int,
     config_hash: str,
+    posting_decisions: Iterable[PostingDecision] = (),
 ) -> RollbackManifest:
     """Build deterministic crane withdrawal manifest and emergency tombstone rules."""
     items: list[CraneRollbackItem] = []
@@ -98,14 +156,13 @@ def build_rollback_manifest(
         config_hash=config_hash,
         items=tuple(items),
         created_ts=alert.detected_ts,
+        posting_decisions=tuple(posting_decisions),
     )
 
 
-def persist_rollback_manifest(manifest: RollbackManifest, state_dir: str | Path | None = None) -> Path:
-    """Persist rollback manifest atomically under writable state directory."""
-    resolution = resolve_writable_dir(state_dir, namespace="crane_yard_index")
-    out_path = Path(resolution.resolved_dir) / f"{manifest.manifest_id}.json"
-    payload = {
+def manifest_to_dict(manifest: RollbackManifest) -> dict[str, Any]:
+    """Serialize a rollback manifest, including posting adjudication, to a JSON dict."""
+    return {
         "manifest_id": manifest.manifest_id,
         "alert_id": manifest.alert_id,
         "from_epoch": manifest.from_epoch,
@@ -123,5 +180,62 @@ def persist_rollback_manifest(manifest: RollbackManifest, state_dir: str | Path 
             }
             for item in manifest.items
         ],
+        "posting_decisions": [
+            {
+                "crane_id": d.crane_id,
+                "event_id": d.event_id,
+                "window": [d.window.start_ts, d.window.end_ts],
+                "published_epoch": d.published_epoch,
+                "source_batch": d.source_batch,
+                "event_ts": d.event_ts,
+                "decision": d.decision,
+                "reason_code": d.reason_code,
+            }
+            for d in manifest.posting_decisions
+        ],
     }
-    return atomic_write_json(out_path, payload)
+
+
+def manifest_from_dict(payload: dict[str, Any]) -> RollbackManifest:
+    """Reconstruct a rollback manifest from its persisted JSON dict (idempotent replay)."""
+    items = tuple(
+        CraneRollbackItem(
+            crane_id=str(item["crane_id"]),
+            fault_window=ScheduleWindow(int(item["fault_window"][0]), int(item["fault_window"][1])),
+            reason_code=str(item["reason_code"]),
+            action=str(item["action"]),
+            generated_safety_rule=dict(item["generated_safety_rule"]),
+        )
+        for item in payload.get("items", ())
+    )
+    decisions = tuple(
+        PostingDecision(
+            crane_id=str(d["crane_id"]),
+            event_id=str(d["event_id"]),
+            window=ScheduleWindow(int(d["window"][0]), int(d["window"][1])),
+            published_epoch=int(d["published_epoch"]),
+            source_batch=str(d["source_batch"]),
+            event_ts=int(d["event_ts"]),
+            decision=str(d["decision"]),
+            reason_code=str(d["reason_code"]),
+        )
+        for d in payload.get("posting_decisions", ())
+    )
+    return RollbackManifest(
+        manifest_id=str(payload["manifest_id"]),
+        alert_id=str(payload["alert_id"]),
+        from_epoch=int(payload["from_epoch"]),
+        target_safe_epoch=int(payload["target_safe_epoch"]),
+        new_epoch_id=int(payload["new_epoch_id"]),
+        config_hash=str(payload["config_hash"]),
+        items=items,
+        created_ts=int(payload["created_ts"]),
+        posting_decisions=decisions,
+    )
+
+
+def persist_rollback_manifest(manifest: RollbackManifest, state_dir: str | Path | None = None) -> Path:
+    """Persist rollback manifest atomically under writable state directory."""
+    resolution = resolve_writable_dir(state_dir, namespace="crane_yard_index")
+    out_path = Path(resolution.resolved_dir) / f"{manifest.manifest_id}.json"
+    return atomic_write_json(out_path, manifest_to_dict(manifest))
